@@ -19,8 +19,15 @@
 #include <pexpert/pexpert.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IONotifier.h>
+#include <kern/clock.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
+#include "PenBlePressure.h"
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+#include <IOKit/hid/IOHIDElement.h>
+#endif
 #endif
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
@@ -255,6 +262,375 @@ static void install(IORegistryEntry *driver) {
 #endif
 #endif
 }  // namespace edge
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+static inline int16_t penScaleTiltS16(int deg) {
+    if (deg < -70) deg = -70;
+    else if (deg > 70) deg = 70;
+    int32_t v = static_cast<int32_t>((static_cast<int64_t>(deg) * 32767LL) / 90LL);
+    if (v < -32767) v = -32767;
+    else if (v > 32767) v = 32767;
+    return static_cast<int16_t>(v);
+}
+// Report 4: Digitizer / Pen / Stylus (12-byte report: ID + flags + X + Y + Pressure + TiltX16 + TiltY16).
+// Physical dimensions match the 12.4" 3:2 panel (262.1 mm x 174.7 mm in 0.1 mm units).
+// Tip Pressure LogicalMax=4095 matches M80p 4096-level range; X/Y Tilt use 16-bit
+// signed Logical -32767..+32767 (Physical -90..+90 deg) for macOS NSEvent.tilt [-1..+1].
+static const unsigned char penDescriptor[] = {
+    0x05,0x0d,0x09,0x02,0xa1,0x01,0x85,0x04,
+    0x09,0x20,0xa1,0x00,
+    0x09,0x32,0x09,0x42,0x09,0x44,0x09,0x5a,
+    0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x04,0x81,0x02,
+    0x75,0x04,0x95,0x01,0x81,0x03,
+    0x05,0x01,0x09,0x30,0x55,0x0e,0x65,0x11,0x35,0x00,0x46,0x3d,0x0a,
+    0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x01,0x81,0x02,
+    0x09,0x31,0x46,0xd3,0x06,0x81,0x02,
+    0x35,0x00,0x45,0x00,0x55,0x00,0x65,0x00,
+    0x05,0x0d,0x09,0x30,0x15,0x00,0x26,0xff,0x0f,0x75,0x10,0x95,0x01,0x81,0x02,
+    0x09,0x3d,0x09,0x3e,0x16,0x01,0x80,0x26,0xff,0x7f,0x35,0xa6,0x45,0x5a,0x65,0x14,
+    0x75,0x10,0x95,0x02,0x81,0x02,
+    0xc0,0xc0
+};
+// Mode 3 companion absolute mouse for desktop click/drag fallback.
+static const unsigned char penPointerDescriptor[] = {
+    0x05,0x01,0x09,0x02,0xa1,0x01,0x09,0x01,0xa1,0x00,
+    0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x03,0x81,0x02,
+    0x75,0x05,0x95,0x01,0x81,0x03,
+    0x05,0x01,0x09,0x30,0x09,0x31,0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x02,0x81,0x02,
+    0x09,0x38,0x15,0x81,0x25,0x7f,0x75,0x08,0x95,0x01,0x81,0x06,
+    0xc0,0xc0
+};
+class NativeHidInput;
+static NativeHidInput *penDevice;
+static NativeHidInput *penPointerDevice;
+struct PenPointerSample { unsigned x, y; bool range, contact; };
+
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+// Pure-kernel observer for Xiaomi Focus Pen (VID 0x0022 PID 0x4D80 / 0x4D81)
+// BLE HID IOHIDUserDevice: workloop-serialized reads of live Report ID 5
+// (pressure) and Report ID 2 (side keys 0x4E/0x4B & top Focus key 0x6E)
+// directly from kIOHIDInputReportElementsKey (actual IOHIDElement* instances).
+namespace penBle {
+constexpr unsigned kMaxDevices = 4;
+constexpr uint32_t kVendorId = SHENG_PEN_VID_XIAOMI_BT;
+constexpr uint32_t kProductIdM80p = SHENG_PEN_PID_FOCUS_M80P;
+constexpr uint32_t kProductIdP81c = SHENG_PEN_PID_FOCUS_PRO_P81C;
+constexpr uint64_t kPressureTimeoutNs = 500000000ull;
+
+struct Slot {
+    IOHIDDevice *device;
+    IOHIDElement *report5;
+    IOHIDElement *report2;
+    uint32_t vid;
+    uint32_t pid;
+};
+
+struct ReadState {
+    IOHIDElement *report5;
+    IOHIDElement *report2;
+    uint32_t pid;
+    bool hasPressure;
+    uint32_t pressure;
+    uint32_t rawPressure;
+    uint32_t r5Len;
+    uint64_t timestamp;
+    uint8_t r5Sample[8];
+    bool hasReport2;
+    uint32_t r2Len;
+    uint64_t r2Timestamp;
+    uint32_t buttons;
+    uint32_t key;
+};
+
+static IOLock *gLock;
+static IONotifier *gMatchNotifier;
+static IONotifier *gTermNotifier;
+static Slot gSlots[kMaxDevices];
+static unsigned gSlotCount;
+static uint64_t gTimeoutTicks;
+static uint64_t gLastReportTs;
+static uint64_t gLastReport2Ts;
+static uint32_t gPrevButtons;
+static ShengPenBleDiag gDiag;
+
+static IOHIDElement *asElement(OSObject *obj) {
+    return obj && obj->metaCast("IOHIDElement") ? static_cast<IOHIDElement *>(obj) : nullptr;
+}
+static IOHIDDevice *asHidDevice(IOService *svc) {
+    return svc && svc->metaCast("IOHIDDevice") ? static_cast<IOHIDDevice *>(svc) : nullptr;
+}
+static bool isFocusPenBle(IOHIDDevice *device, uint32_t *vidOut, uint32_t *pidOut) {
+    if (!device) return false;
+    OSObject *vidObj = device->copyProperty("VendorID");
+    OSObject *pidObj = device->copyProperty("ProductID");
+    OSObject *trObj  = device->copyProperty("Transport");
+    OSNumber *vid = OSDynamicCast(OSNumber, vidObj);
+    OSNumber *pid = OSDynamicCast(OSNumber, pidObj);
+    OSString *tr  = OSDynamicCast(OSString, trObj);
+    bool ok = false;
+    uint32_t v = 0, p = 0;
+    if (vid && pid && tr &&
+        (tr->isEqualTo("Bluetooth") || tr->isEqualTo("Bluetooth Low Energy") ||
+         tr->isEqualTo("BluetoothLowEnergy"))) {
+        v = vid->unsigned32BitValue();
+        p = pid->unsigned32BitValue();
+        ok = (v == kVendorId && (p == kProductIdM80p || p == kProductIdP81c));
+    }
+    if (ok) {
+        if (vidOut) *vidOut = v;
+        if (pidOut) *pidOut = p;
+    }
+    OSSafeReleaseNULL(trObj);
+    OSSafeReleaseNULL(pidObj);
+    OSSafeReleaseNULL(vidObj);
+    return ok;
+}
+static void releaseSlot(Slot &slot) {
+    OSSafeReleaseNULL(slot.report5);
+    OSSafeReleaseNULL(slot.report2);
+    OSSafeReleaseNULL(slot.device);
+    slot.vid = 0;
+    slot.pid = 0;
+}
+static bool onMatched(void *, void *, IOService *service, IONotifier *) {
+    IOHIDDevice *device = asHidDevice(service);
+    uint32_t vid = 0, pid = 0;
+    if (!isFocusPenBle(device, &vid, &pid)) return true;
+    IOHIDElement *report5 = nullptr;
+    IOHIDElement *report2 = nullptr;
+    if (OSObject *raw = device->copyProperty(kIOHIDInputReportElementsKey)) {
+        if (OSArray *arr = OSDynamicCast(OSArray, raw)) {
+            for (unsigned i = 0; i < arr->getCount(); ++i) {
+                IOHIDElement *elem = asElement(arr->getObject(i));
+                if (!elem) continue;
+                const uint32_t rid = elem->getReportID();
+                if (rid == 5u && !report5) {
+                    report5 = elem;
+                    report5->retain();
+                } else if (rid == 2u && !report2) {
+                    report2 = elem;
+                    report2->retain();
+                }
+            }
+        }
+        raw->release();
+    }
+    IOLog("[sheng-pen-ble] matched vid=0x%x pid=0x%x r5=%u r2=%u\n",
+          vid, pid, report5 ? 1u : 0u, report2 ? 1u : 0u);
+    IOLockLock(gLock);
+    ++gDiag.seen;
+    gDiag.vid = vid;
+    gDiag.pid = pid;
+    if (report5 || report2) {
+        bool exists = false;
+        for (unsigned i = 0; i < gSlotCount; ++i) {
+            if (gSlots[i].device == device) { exists = true; break; }
+        }
+        if (!exists && gSlotCount < kMaxDevices) {
+            device->retain();
+            gSlots[gSlotCount++] = {device, report5, report2, vid, pid};
+            report5 = report2 = nullptr;
+        }
+        gDiag.attached = gSlotCount;
+    }
+    IOLockUnlock(gLock);
+    OSSafeReleaseNULL(report5);
+    OSSafeReleaseNULL(report2);
+    return true;
+}
+static bool onTerminated(void *, void *, IOService *service, IONotifier *) {
+    IOHIDDevice *device = asHidDevice(service);
+    if (!device || !gLock) return true;
+    Slot removed = {};
+    bool found = false;
+    IOLockLock(gLock);
+    for (unsigned i = 0; i < gSlotCount; ++i) {
+        if (gSlots[i].device == device) {
+            removed = gSlots[i];
+            gSlots[i] = gSlots[--gSlotCount];
+            gSlots[gSlotCount] = {};
+            found = true;
+            break;
+        }
+    }
+    gDiag.attached = gSlotCount;
+    if (!gSlotCount) {
+        gDiag.pressure = 0;
+        gPrevButtons = 0;
+    }
+    IOLockUnlock(gLock);
+    if (found) releaseSlot(removed);
+    return true;
+}
+static IOReturn readDeviceAction(OSObject *, void *arg0, void *, void *, void *) {
+    auto *st = static_cast<ReadState *>(arg0);
+    if (!st) return kIOReturnBadArgument;
+    if (st->report5) {
+        const uint64_t ts = st->report5->getTimeStamp();
+        if (OSData *data = st->report5->getDataValue()) {
+            const size_t len = data->getLength();
+            const uint8_t *bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
+            st->r5Len = static_cast<uint32_t>(len);
+            if (bytes && len) {
+                const size_t copyLen = len < 8u ? len : 8u;
+                for (size_t k = 0; k < copyLen; ++k) st->r5Sample[k] = bytes[k];
+                for (size_t k = copyLen; k < 8u; ++k) st->r5Sample[k] = 0u;
+            }
+            uint32_t pressure = 0, raw = 0;
+            if (sheng_pen_ble_decode_pressure_for_pid(st->pid, 5u, bytes, len, &pressure, &raw)) {
+                st->hasPressure = true;
+                st->pressure = pressure;
+                st->rawPressure = raw;
+                st->timestamp = ts;
+            }
+        }
+    }
+    if (st->report2) {
+        const uint64_t ts2 = st->report2->getTimeStamp();
+        if (OSData *data = st->report2->getDataValue()) {
+            const size_t len = data->getLength();
+            st->r2Len = static_cast<uint32_t>(len);
+            uint32_t btns = 0, key = 0;
+            if (sheng_pen_ble_decode_report2(static_cast<const uint8_t *>(data->getBytesNoCopy()),
+                                             len, &btns, &key)) {
+                st->hasReport2 = true;
+                st->r2Timestamp = ts2;
+                st->buttons = btns;
+                st->key = key;
+            }
+        }
+    }
+    return kIOReturnSuccess;
+}
+static void start() {
+    if (gLock) return;
+    gLock = IOLockAlloc();
+    if (!gLock) return;
+    nanoseconds_to_absolutetime(kPressureTimeoutNs, &gTimeoutTicks);
+    OSDictionary *matching = IOService::serviceMatching("IOHIDUserDevice");
+    if (!matching) return;
+    gMatchNotifier = IOService::addMatchingNotification(gIOMatchedNotification, matching, onMatched, nullptr, nullptr, 0);
+    gTermNotifier = IOService::addMatchingNotification(gIOTerminatedNotification, matching, onTerminated, nullptr, nullptr, 0);
+    matching->release();
+}
+static void stop() {
+    if (gMatchNotifier) { gMatchNotifier->remove(); gMatchNotifier = nullptr; }
+    if (gTermNotifier) { gTermNotifier->remove(); gTermNotifier = nullptr; }
+    if (!gLock) return;
+    Slot copy[kMaxDevices] = {};
+    unsigned count = 0;
+    IOLockLock(gLock);
+    count = gSlotCount;
+    for (unsigned i = 0; i < count; ++i) { copy[i] = gSlots[i]; gSlots[i] = {}; }
+    gSlotCount = 0;
+    gDiag.attached = 0;
+    gDiag.pressure = 0;
+    gPrevButtons = 0;
+    IOLockUnlock(gLock);
+    for (unsigned i = 0; i < count; ++i) releaseSlot(copy[i]);
+}
+static unsigned sample(uint32_t *outPressure, uint64_t *outTime, uint32_t *outButtons) {
+    if (!gLock) {
+        if (outPressure) *outPressure = 0;
+        if (outTime) *outTime = 0;
+        if (outButtons) *outButtons = 0;
+        return 0;
+    }
+    Slot local[kMaxDevices] = {};
+    unsigned count = 0;
+    IOLockLock(gLock);
+    count = gSlotCount;
+    for (unsigned i = 0; i < count; ++i) {
+        local[i] = gSlots[i];
+        if (local[i].device) local[i].device->retain();
+        if (local[i].report5) local[i].report5->retain();
+        if (local[i].report2) local[i].report2->retain();
+    }
+    IOLockUnlock(gLock);
+    uint32_t pressure = 0, raw = 0, r5Len = 0, r2Len = 0, buttons = 0, key = 0;
+    uint64_t bestTs = 0, bestR2Ts = 0;
+    uint8_t r5Sample[8] = {};
+    bool gotPressure = false, gotR2 = false;
+    for (unsigned i = 0; i < count; ++i) {
+        IOWorkLoop *wl = local[i].device ? local[i].device->getWorkLoop() : nullptr;
+        if (!wl) continue;
+        ReadState st = {};
+        st.report5 = local[i].report5;
+        st.report2 = local[i].report2;
+        st.pid = local[i].pid;
+        if (wl->runAction(&readDeviceAction, local[i].device, &st) == kIOReturnSuccess) {
+            if (st.r5Len) r5Len = st.r5Len;
+            if (st.r2Len) r2Len = st.r2Len;
+            if (st.hasPressure && (!gotPressure || st.timestamp >= bestTs)) {
+                gotPressure = true;
+                pressure = st.pressure;
+                raw = st.rawPressure;
+                bestTs = st.timestamp;
+                for (unsigned k = 0; k < 8u; ++k) r5Sample[k] = st.r5Sample[k];
+            }
+            if (st.hasReport2) {
+                buttons |= st.buttons;
+                if (!gotR2 || st.r2Timestamp >= bestR2Ts) {
+                    gotR2 = true;
+                    bestR2Ts = st.r2Timestamp;
+                    if (st.key) key = st.key;
+                }
+            }
+        }
+    }
+    IOLockLock(gLock);
+    if (r5Len) gDiag.r5Len = r5Len;
+    if (r2Len) gDiag.r2Len = r2Len;
+    if (gotPressure) {
+        gDiag.r5LastRaw = raw;
+        gDiag.pressure = pressure;
+        for (unsigned k = 0; k < 8u; ++k) gDiag.r5Sample[k] = r5Sample[k];
+        if (pressure > gDiag.pMax) gDiag.pMax = pressure;
+        if (bestTs && bestTs != gLastReportTs) {
+            if (gLastReportTs && bestTs > gLastReportTs) {
+                uint64_t dtNs = 0;
+                absolutetime_to_nanoseconds(bestTs - gLastReportTs, &dtNs);
+                gDiag.bleDtMs = static_cast<uint32_t>(dtNs / 1000000ull);
+            }
+            ++gDiag.r5Count;
+            gLastReportTs = bestTs;
+        }
+    } else if (!count) {
+        gDiag.pressure = 0;
+    }
+    if (gotR2 && bestR2Ts && bestR2Ts != gLastReport2Ts) {
+        ++gDiag.r2Count;
+        gLastReport2Ts = bestR2Ts;
+        if (key) gDiag.lastKey = key;
+    } else {
+        const uint32_t rising = buttons & ~gPrevButtons;
+        if (rising) {
+            ++gDiag.r2Count;
+            if (rising & SHENG_PEN_BTN_LOWER) gDiag.lastKey = SHENG_PEN_KEY_LOWER;
+            else if (rising & SHENG_PEN_BTN_UPPER) gDiag.lastKey = SHENG_PEN_KEY_UPPER;
+            else if (rising & SHENG_PEN_BTN_FOCUS) gDiag.lastKey = SHENG_PEN_KEY_FOCUS;
+        }
+    }
+    gPrevButtons = count ? buttons : 0u;
+    IOLockUnlock(gLock);
+    for (unsigned i = 0; i < count; ++i) releaseSlot(local[i]);
+    if (outPressure) *outPressure = gotPressure ? pressure : 0u;
+    if (outTime) *outTime = gotPressure ? bestTs : 0ull;
+    if (outButtons) *outButtons = count ? buttons : 0u;
+    return count;
+}
+static void copyDiag(ShengPenBleDiag *out) {
+    if (!out) return;
+    *out = {};
+    if (!gLock) return;
+    // Refresh live state once if attached so sysctl sees latest BLE counters even while idle.
+    (void)sample(nullptr, nullptr, nullptr);
+    IOLockLock(gLock);
+    *out = gDiag;
+    IOLockUnlock(gLock);
+}
+} // namespace penBle
+#endif
+#endif
 class NativeHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeHidInput)
     IOWorkLoop *inputLoop=nullptr;
@@ -279,6 +655,39 @@ class NativeHidInput : public IOHIDDevice {
         return true;
     }
     bool powerKeyOnly=false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    bool penOnly=false;
+    bool penPointerOnly=false;
+    unsigned penMode=0;
+    uint8_t penPointerButtons=0;
+    bool penPointerPosValid=false;
+    unsigned penPointerX=0, penPointerY=0;
+    static IOReturn penPointerAction(OSObject *owner,void *payload,void *,void *,void *) {
+        auto *self=static_cast<NativeHidInput *>(owner);
+        const auto *s=static_cast<const PenPointerSample *>(payload);
+        const bool range=s && s->range;
+        const uint8_t mask=(range && s->contact) ? 1u : 0u;
+        const unsigned x=range ? s->x : self->penPointerX;
+        const unsigned y=range ? s->y : self->penPointerY;
+        if(!range && !self->penPointerButtons && !mask) return kIOReturnSuccess;
+        if(self->penPointerPosValid && mask==self->penPointerButtons && x==self->penPointerX && y==self->penPointerY) return kIOReturnSuccess;
+        unsigned char report[]={mask,static_cast<unsigned char>(x),static_cast<unsigned char>(x>>8),
+            static_cast<unsigned char>(y),static_cast<unsigned char>(y>>8),0};
+        auto *buf=IOBufferMemoryDescriptor::withBytes(report,sizeof report,kIODirectionNone);
+        const IOReturn res=buf ? self->submitReport(buf) : kIOReturnNoMemory;
+        OSSafeReleaseNULL(buf);
+        if(res==kIOReturnSuccess){self->penPointerButtons=mask;self->penPointerX=x;self->penPointerY=y;self->penPointerPosValid=true;}
+        return res;
+    }
+    static IOReturn penAction(OSObject *owner,void *payload,void *,void *,void *) {
+        auto *self=static_cast<NativeHidInput *>(owner);
+        if(!self->hasEventDriverCached())return kIOReturnNotReady;
+        auto *buf=IOBufferMemoryDescriptor::withBytes(payload,12,kIODirectionNone);
+        const IOReturn res=buf ? self->submitReport(buf) : kIOReturnNoMemory;
+        OSSafeReleaseNULL(buf);
+        return res;
+    }
+#endif
     bool eventDriverFound=false;
     IOReturn submitReport(IOMemoryDescriptor *report) {
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
@@ -448,16 +857,52 @@ class NativeHidInput : public IOHIDDevice {
 public:
     void setTouchOnly() {touchOnly=true;}
     void setPowerKeyOnly() {powerKeyOnly=true;}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    void setPenOnly(unsigned mode) {penOnly=true; penMode=mode;}
+    void setPenPointerOnly() {penPointerOnly=true;}
+    bool sendPen(int x,int y,unsigned pressure,unsigned flags,int tx,int ty) {
+        const unsigned hx=transformCoordinate(x,30480);
+        const unsigned hy=transformCoordinate(y,20320);
+        const bool inRange=(flags&1u)!=0u;
+        const bool contact=(flags&3u)==3u && pressure>0u;
+        if(pressure>4095u)pressure=4095u;
+        const uint16_t utx=static_cast<uint16_t>(penScaleTiltS16(tx));
+        const uint16_t uty=static_cast<uint16_t>(penScaleTiltS16(ty));
+        auto *pointer=(penMode==3u) ? __atomic_load_n(&penPointerDevice,__ATOMIC_ACQUIRE) : nullptr;
+        if(pointer && contact) {
+            PenPointerSample sample{hx,hy,true,true};
+            return pointer->inputLoop->runAction(&NativeHidInput::penPointerAction,pointer,&sample)==kIOReturnSuccess;
+        }
+        if(pointer) {
+            PenPointerSample sample{hx,hy,inRange,false};
+            pointer->inputLoop->runAction(&NativeHidInput::penPointerAction,pointer,&sample);
+        }
+        unsigned char report[12]={
+            4u, static_cast<unsigned char>(flags & 0x0fu),
+            static_cast<unsigned char>(hx), static_cast<unsigned char>(hx>>8),
+            static_cast<unsigned char>(hy), static_cast<unsigned char>(hy>>8),
+            static_cast<unsigned char>(pressure), static_cast<unsigned char>(pressure>>8),
+            static_cast<unsigned char>(utx), static_cast<unsigned char>(utx>>8),
+            static_cast<unsigned char>(uty), static_cast<unsigned char>(uty>>8)
+        };
+        return inputLoop->runAction(&NativeHidInput::penAction,this,report)==kIOReturnSuccess;
+    }
+#endif
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
     OSString *newTransportString() const override {
         if (powerKeyOnly) return OSString::withCString("SPMI");
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penOnly || penPointerOnly) return OSString::withCString("SPI");
         if (touchOnly) return OSString::withCString("Virtual");
 #endif
         return OSString::withCString(touchOnly?"SPI":"Virtual");
     }
     OSString *newProductString() const override {
         if (powerKeyOnly) return OSString::withCString("Native Consumer Power/Volume Keys");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penOnly) return OSString::withCString("Sheng Focus Pen Digitizer");
+        if (penPointerOnly) return OSString::withCString("Sheng Focus Pen Contact");
+#endif
         return OSString::withCString(touchOnly?"Offline touch digitizer":"Offline HID input probe");
     }
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
@@ -466,6 +911,16 @@ public:
             *out = IOBufferMemoryDescriptor::withBytes(powerKeyDescriptor,sizeof powerKeyDescriptor,kIODirectionNone);
             return *out ? kIOReturnSuccess : kIOReturnNoMemory;
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penPointerOnly) {
+            *out = IOBufferMemoryDescriptor::withBytes(penPointerDescriptor,sizeof penPointerDescriptor,kIODirectionNone);
+            return *out ? kIOReturnSuccess : kIOReturnNoMemory;
+        }
+        if (penOnly) {
+            *out = IOBufferMemoryDescriptor::withBytes(penDescriptor,sizeof penDescriptor,kIODirectionNone);
+            return *out ? kIOReturnSuccess : kIOReturnNoMemory;
+        }
+#endif
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
         size_t size;
         if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
@@ -524,6 +979,40 @@ public:
             if (&native_buttons_set_sink) native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
             return true;
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penPointerOnly) {
+            if (!setProperty("Built-In",true) || !IOHIDDevice::start(provider)) return false;
+            retain();
+            __atomic_store_n(&penPointerDevice,this,__ATOMIC_RELEASE);
+            return true;
+        }
+        if (penOnly) {
+            setProperty("Built-In",true);
+            setProperty("DisplayIntegrated",true);
+            setProperty("PrimaryUsagePage",(unsigned long long)0x0d,32);
+            setProperty("PrimaryUsage",(unsigned long long)0x02,32);
+            if (!setProperty("DigitizerCollectionDispatch",false)) return false;
+            if (!setProperty("DigitizerTipThreshold",(unsigned long long)0,32)) return false;
+            if (penMode == 1u) {
+                if (!setProperty("IOProbeScore",(unsigned long long)50000,32)) return false;
+            }
+            OSDictionary *penProps = OSDictionary::withCapacity(1);
+            OSNumber *thr = OSNumber::withNumber((unsigned long long)0,32);
+            if (!penProps || !thr) { OSSafeReleaseNULL(penProps); OSSafeReleaseNULL(thr); return false; }
+            penProps->setObject("DigitizerTipThreshold",thr);
+            bool pub = setProperty("HIDEventServiceProperties",penProps);
+            thr->release(); penProps->release();
+            if (!pub) return false;
+            publishContainerID();
+            if (!IOHIDDevice::start(provider)) return false;
+            retain();
+            __atomic_store_n(&penDevice,this,__ATOMIC_RELEASE);
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+            penBle::start();
+#endif
+            return true;
+        }
+#endif
         unsigned touch=0, split=0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         split=1;
@@ -570,6 +1059,22 @@ public:
             IOHIDDevice::stop(provider);
             return;
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penOnly) {
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+            penBle::stop();
+#endif
+            __atomic_store_n(&penDevice,(NativeHidInput *)nullptr,__ATOMIC_RELEASE);
+            IOHIDDevice::stop(provider);
+            return;
+        }
+        if (penPointerOnly) {
+            inputLoop->runAction(&NativeHidInput::penPointerAction,this,nullptr);
+            __atomic_store_n(&penPointerDevice,(NativeHidInput *)nullptr,__ATOMIC_RELEASE);
+            IOHIDDevice::stop(provider);
+            return;
+        }
+#endif
         if(touchMatching){touchMatching->remove();touchMatching=nullptr;}
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
@@ -582,3 +1087,41 @@ OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}
 extern "C" IOService *native_hid_touch_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setTouchOnly();return device;}
 extern "C" IOService *native_hid_power_key_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setPowerKeyOnly();return device;}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" IOService *native_hid_pen_allocate(unsigned mode) {
+    NativeHidInput *device = new NativeHidInput;
+    if (device) device->setPenOnly(mode);
+    return device;
+}
+extern "C" IOService *native_hid_pen_pointer_allocate(void) {
+    NativeHidInput *device = new NativeHidInput;
+    if (device) device->setPenPointerOnly();
+    return device;
+}
+extern "C" bool native_hid_pen_report(int x,int y,unsigned pressure,unsigned flags,int tx,int ty) {
+    auto *device = __atomic_load_n(&penDevice,__ATOMIC_ACQUIRE);
+    return device && device->sendPen(x,y,pressure,flags,tx,ty);
+}
+extern "C" void native_hid_pen_ble_start(void) {
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+    penBle::start();
+#endif
+}
+extern "C" bool native_hid_pen_ble_sample(uint32_t *pressure,uint64_t *pressureTime,uint32_t *buttons) {
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+    return penBle::sample(pressure,pressureTime,buttons) > 0u;
+#else
+    if (pressure) *pressure = 0u;
+    if (pressureTime) *pressureTime = 0ull;
+    if (buttons) *buttons = 0u;
+    return false;
+#endif
+}
+extern "C" void native_hid_pen_ble_diag(struct ShengPenBleDiag *out) {
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+    penBle::copyDiag(out);
+#else
+    if (out) *out = {};
+#endif
+}
+#endif
